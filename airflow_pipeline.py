@@ -1,15 +1,27 @@
 import io
 import logging
-import os
 
 import geopandas
 import pandas as pd
 import pendulum
 import requests
-from airflow.sdk import ObjectStoragePath, dag, task
-from shapely import wkt
+from airflow.providers.google.cloud.transfers.gcs_to_bigquery import (
+    GCSToBigQueryOperator,
+)
+from airflow.sdk import ObjectStoragePath, Variable, dag, task
 
+logger = logging.getLogger(__name__)
 
+def upload_to_gcs_parquet(data, mode: str, path: ObjectStoragePath):
+    """
+    #### Upload to GCS
+    Uploads the transformed data to Google Cloud Storage.
+    """  
+    with path.open(mode) as file:
+        data.to_parquet(file)
+
+    logger.info(f'Successfully upload {path.name} to Google cloud storage')
+    
 @dag(
     schedule=None,
     start_date=pendulum.datetime(2021, 1, 1, tz="UTC"),
@@ -19,12 +31,13 @@ def electric_vehicle_population():
 
     @task()
     def extract():
-        logger = logging.getLogger(__name__)
-        logger.setLevel(logging.DEBUG)
-
+        BASE_PATH = ObjectStoragePath(
+            Variable.get('gcs_bucket_ev_population'),
+            protocol='gs'
+        )
         URL = "https://data.wa.gov/resource/f6w7-q2d2.csv"
 
-        LIMIT = 100_000
+        LIMIT = 50_000
         OFFSET = 0
 
         chunks = []
@@ -80,16 +93,22 @@ def electric_vehicle_population():
 
         logger.info('Data load success')
 
-        base = ObjectStoragePath('gs://ev_population_data_pipeline_bucket/')
-        raw_path = base / f'raw/{pendulum.now().year}-{pendulum.now().strftime('%b')} ev_population_raw_data.parquet'
+        raw_file_path = f'raw/{pendulum.now().year}-{pendulum.now().strftime('%b')} raw_ev_population_data.parquet'
+        full_path = BASE_PATH / raw_file_path
 
-        with raw_path.open('wb') as file:
-            df.to_parquet(file)
+        upload_to_gcs_parquet(df, 'wb', full_path)
 
-        return raw_path
+        return raw_file_path
 
     @task()
-    def transform(raw_path: ObjectStoragePath):
+    def transform(raw_file_path: str):
+        BASE_PATH = ObjectStoragePath(
+                    Variable.get('gcs_bucket_ev_population'),
+                    protocol='gs'
+        )
+
+        full_path = BASE_PATH / raw_file_path
+
         categories = {
             'cafv_type': {
                 'clean alternative fuel vehicle eligible',
@@ -103,10 +122,7 @@ def electric_vehicle_population():
                 'not defined'
             }}
         
-        logger = logging.getLogger(__name__)
-        logger.setLevel(logging.DEBUG)
-
-        with raw_path.open("rb") as f:
+        with full_path.open("rb") as f:
             df = pd.read_parquet(f)
 
         df = df.apply(lambda x: x.str.lower().str.strip() if x.dtype.name == 'string' else x)
@@ -127,38 +143,48 @@ def electric_vehicle_population():
 
         null = df.isnull().any(axis=1)
 
-        base = ObjectStoragePath('gs://ev_population_data_pipeline_bucket/')
-        null_output_path = base / f'transformed/{pendulum.now().year}-{pendulum.now().strftime('%b')} ev_population_null_data.parquet'
-        clean_output_path = base / f'transformed/{pendulum.now().year}-{pendulum.now().strftime('%b')} ev_population_clean_data.parquet'
+        clean_file_path = f'transformed/{pendulum.now().year}-{pendulum.now().strftime('%b')} clean_ev_population.parquet'
+        null_file_path = f'transformed/{pendulum.now().year}-{pendulum.now().strftime('%b')} null_ev_population.parquet'
 
-        with null_output_path.open('wb') as file:
-            df[null].to_parquet(file)
+        clean_full_path = BASE_PATH / clean_file_path
+        null_full_path = BASE_PATH / null_file_path
 
-        logger.info(f'Successfully upload {null_output_path.name} to Google cloud storage')
+        upload_to_gcs_parquet(df[null], 'wb', null_full_path)
+        upload_to_gcs_parquet(df[~null], 'wb', clean_full_path)
 
-        with clean_output_path.open('wb') as file:
-            df[~null].to_parquet(file)
-
-        logger.info(f'Successfully upload {clean_output_path.name} to Google cloud storage')
         logger.info('Data transformation success')
 
-        return [null_output_path, clean_output_path]
+        return [
+        {"source_objects": [clean_file_path],
+         "destination_project_dataset_table": "data-engineer-project-506916.ev_population_data.clean_ev_population"},
+        {"source_objects": [null_file_path],
+         "destination_project_dataset_table": "data-engineer-project-506916.ev_population_data.null_ev_population"},
+        ]
 
-    # @task()
-    # def load(total_ev_population: int):
-    #     """
-    #     #### Load task
-    #     Prints out the total electric vehicle population.
-    #     """
-    #     print(f"Total electric vehicle population is: {total_ev_population}")
-
-    # ev_data = extract()
-
-    # ev_summary = transform(ev_data)
-    # load(ev_summary["total_ev_population"])
-
-    raw_path = extract()
-    paths = transform(raw_path)
+    GCSToBigQueryOperator.partial(
+        task_id='load',
+        bucket= '{{ var.value.gcs_bucket_ev_population }}',
+        schema_fields=[
+        {"name": "vin_1_10", "type": "STRING", "mode": "NULLABLE"},
+        {"name": "county", "type": "STRING", "mode": "NULLABLE"},
+        {"name": "city", "type": "STRING", "mode": "NULLABLE"},
+        {"name": "state", "type": "STRING", "mode": "NULLABLE"},
+        {"name": "zip_code", "type": "STRING", "mode": "NULLABLE"},
+        {"name": "model_year", "type": "INTEGER", "mode": "NULLABLE"},
+        {"name": "make", "type": "STRING", "mode": "NULLABLE"},
+        {"name": "model", "type": "STRING", "mode": "NULLABLE"},
+        {"name": "ev_type", "type": "STRING", "mode": "NULLABLE"},
+        {"name": "cafv_type", "type": "STRING", "mode": "NULLABLE"},
+        {"name": "electric_range", "type": "FLOAT", "mode": "NULLABLE"},
+        {"name": "legislative_district", "type": "STRING", "mode": "NULLABLE"},
+        {"name": "dol_vehicle_id", "type": "STRING", "mode": "NULLABLE"},
+        {"name": "geocoded_column", "type": "BYTES", "mode": "NULLABLE"},
+        {"name": "electric_utility", "type": "STRING", "mode": "NULLABLE"},
+        {"name": "_2020_census_tract", "type": "STRING", "mode": "NULLABLE"}
+        ],
+        source_format="PARQUET",
+        write_disposition="WRITE_TRUNCATE"
+    ).expand_kwargs(transform(extract()))
 
 evp = electric_vehicle_population()
 
