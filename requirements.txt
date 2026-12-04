@@ -1,0 +1,36 @@
+# Runtime dependencies for the electric vehicle population pipeline.
+#
+# Pinned to the releases the pipeline was developed and tested against.
+# Python 3.12+ is required: airflow_pipeline.py nests single quotes inside
+# f-strings (e.g. f'...{now.strftime('%b')}...'), which needs 3.12 or newer.
+#
+# Only third-party packages appear here — io, os, logging, datetime and
+# dataclasses are standard library.
+
+# --- Core data handling -------------------------------------------------
+pandas==3.1.2
+pyarrow==26.0.1                          # Parquet engine behind read_parquet / to_parquet
+geopandas==1.2.1
+shapely==2.2.0                           # WKT -> WKB conversion of geocoded_column
+
+# --- HTTP / time --------------------------------------------------------
+requests==2.34.2
+pendulum==3.3.0                          # month-stamped object names, DAG start_date
+
+# --- Google Cloud -------------------------------------------------------
+google-cloud-storage==3.17.3             # notebook: direct GCS client
+
+# --- Orchestration ------------------------------------------------------
+apache-airflow==3.4.0
+apache-airflow-providers-google==23.0.0  # ObjectStoragePath, GCSToBigQueryOperator
+
+# Note: `dataexp` is NOT required. The notebook has a leftover
+# `from dataexp import Dataexp` line that is never used, so it has been removed
+# from the notebook; no cell instantiates Dataexp or touches the package.
+
+# Note: for a real Airflow deployment, install Airflow and the Google provider
+# together with Airflow's official constraints file so the transitive
+# dependency set stays consistent:
+#
+#   pip install "apache-airflow==3.4.0" "apache-airflow-providers-google==23.0.0" \
+#     --constraint "https://raw.githubusercontent.com/apache/airflow/constraints-3.4.0/constraints-3.12.txt"
